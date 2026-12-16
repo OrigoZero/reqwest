@@ -1333,7 +1333,8 @@ struct ClientHandle {
 }
 
 type OneshotResponse = oneshot::Sender<crate::Result<async_impl::Response>>;
-type ThreadSender = mpsc::UnboundedSender<(async_impl::Request, OneshotResponse)>;
+type ThreadSender =
+    mpsc::UnboundedSender<(async_impl::Request, OneshotResponse, Option<crate::request_observer::Carried>)>;
 
 struct InnerClientHandle {
     tx: Option<ThreadSender>,
@@ -1360,7 +1361,7 @@ impl ClientHandle {
     fn new(builder: ClientBuilder) -> crate::Result<ClientHandle> {
         let timeout = builder.timeout;
         let builder = builder.inner;
-        let (tx, rx) = mpsc::unbounded_channel::<(async_impl::Request, OneshotResponse)>();
+        let (tx, rx) = mpsc::unbounded_channel();
         let (spawn_tx, spawn_rx) = oneshot::channel::<crate::Result<()>>();
         let handle = thread::Builder::new()
             .name("reqwest-internal-sync-runtime".into())
@@ -1397,9 +1398,14 @@ impl ClientHandle {
 
                     let mut rx = rx;
 
-                    while let Some((req, req_tx)) = rx.recv().await {
+                    while let Some((req, req_tx, carried)) = rx.recv().await {
+                        // The request's work, and the connection tasks it
+                        // opens, run for what its caller's code ran for.
                         let req_fut = client.execute(req);
-                        tokio::spawn(forward(req_fut, req_tx));
+                        tokio::spawn(crate::request_observer::observed(
+                            carried,
+                            forward(req_fut, req_tx),
+                        ));
                     }
 
                     trace!("({:?}) Receiver is shutdown", thread::current().id());
@@ -1441,7 +1447,7 @@ impl ClientHandle {
             .tx
             .as_ref()
             .expect("core thread exited early")
-            .send((req, tx))
+            .send((req, tx, crate::request_observer::carry()))
             .expect("core thread panicked");
 
         let result: Result<crate::Result<async_impl::Response>, wait::Waited<crate::Error>> =

@@ -934,7 +934,7 @@ impl ClientBuilder {
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
 
         let mut builder =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+            hyper_util::client::legacy::Client::builder(crate::request_observer::ObservingExecutor);
         #[cfg(feature = "http2")]
         {
             if matches!(config.http_version_pref, HttpVersionPref::Http2) {

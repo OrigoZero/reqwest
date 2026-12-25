@@ -437,6 +437,19 @@ impl ClientBuilder {
         self.with_inner(move |inner| inner.pool_max_idle_per_host(max))
     }
 
+    /// Set the most bytes of a request an HTTP/1 connection holds before it
+    /// writes them to its socket.
+    ///
+    /// A connection takes a streamed request body from its source until it
+    /// holds this much, and takes no more until all of it is written, so the
+    /// bytes it has taken run at most this far ahead of its socket.
+    ///
+    /// The default is hyper's own, about 400 KB. Values under 8192, hyper's
+    /// minimum, are raised to it.
+    pub fn http1_max_buf_size(self, max: usize) -> ClientBuilder {
+        self.with_inner(move |inner| inner.http1_max_buf_size(max))
+    }
+
     /// Send headers as title case instead of lowercase.
     pub fn http1_title_case_headers(self) -> ClientBuilder {
         self.with_inner(|inner| inner.http1_title_case_headers())
@@ -730,6 +743,21 @@ impl ClientBuilder {
         D: Into<Option<Duration>>,
     {
         self.with_inner(move |inner| inner.tcp_user_timeout(val))
+    }
+
+    /// Set the `TCP_NOTSENT_LOWAT` option on all sockets: the most bytes the
+    /// system holds that it has not sent yet.
+    ///
+    /// A socket at the limit takes no more bytes until some are sent, so what
+    /// a request has written runs at most this far, and the bytes in flight,
+    /// ahead of what the peer has received. The system goes on sizing the
+    /// bytes in flight by itself, so the option costs no throughput.
+    ///
+    /// If `None`, the option will not be set.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn tcp_notsent_lowat(self, lowat: impl Into<Option<u32>>) -> ClientBuilder {
+        let lowat = lowat.into();
+        self.with_inner(move |inner| inner.tcp_notsent_lowat(lowat))
     }
 
     // Alt Transports

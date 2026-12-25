@@ -183,6 +183,10 @@ doc-comment = "0.3"
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread"] }
 futures-util = { version = "0.3.28", default-features = false, features = ["std", "alloc"] }
 
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+# `TCP_NOTSENT_LOWAT`, on the sockets hyper-util opens with it.
+socket2 = { version = "0.6", features = ["all"] }
+
 # wasm
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

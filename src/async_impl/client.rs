@@ -23,7 +23,7 @@ use crate::connect::uds::UnixSocketProvider;
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
     sealed::{Conn, Unnameable},
-    BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder,
+    BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder, HttpConnector,
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -49,7 +49,6 @@ use crate::{IntoUrl, Method, Proxy, Url};
 use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
 use http::uri::Scheme;
 use http::Uri;
-use hyper_util::client::legacy::connect::HttpConnector;
 #[cfg(feature = "default-tls")]
 use native_tls_crate::TlsConnector;
 use pin_project_lite::pin_project;
@@ -176,6 +175,8 @@ struct Config {
     tcp_keepalive_retries: Option<u32>,
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     tcp_user_timeout: Option<Duration>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    tcp_notsent_lowat: Option<u32>,
     #[cfg(any(feature = "native-tls", feature = "__rustls"))]
     identity: Option<Identity>,
     proxies: Vec<ProxyMatcher>,
@@ -206,6 +207,7 @@ struct Config {
     connector_layers: Vec<BoxedConnectorLayer>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
+    http1_max_buf_size: Option<usize>,
     http1_title_case_headers: bool,
     http1_allow_obsolete_multiline_headers_in_responses: bool,
     http1_ignore_invalid_headers_in_responses: bool,
@@ -305,6 +307,8 @@ impl ClientBuilder {
                 tcp_keepalive_retries: Some(3),
                 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
                 tcp_user_timeout: Some(Duration::from_secs(30)),
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                tcp_notsent_lowat: None,
                 proxies: Vec::new(),
                 auto_sys_proxy: true,
                 redirect_policy: redirect::Policy::default(),
@@ -335,6 +339,7 @@ impl ClientBuilder {
                 connector_layers: Vec::new(),
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
+                http1_max_buf_size: None,
                 http1_title_case_headers: false,
                 http1_allow_obsolete_multiline_headers_in_responses: false,
                 http1_ignore_invalid_headers_in_responses: false,
@@ -921,6 +926,8 @@ impl ClientBuilder {
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         connector_builder.set_tcp_user_timeout(config.tcp_user_timeout);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        connector_builder.set_tcp_notsent_lowat(config.tcp_notsent_lowat);
 
         #[cfg(feature = "socks")]
         connector_builder.set_socks_resolver(resolver);
@@ -977,6 +984,10 @@ impl ClientBuilder {
 
         if config.http09_responses {
             builder.http09_responses(true);
+        }
+
+        if let Some(max) = config.http1_max_buf_size {
+            builder.http1_max_buf_size(max);
         }
 
         if config.http1_title_case_headers {
@@ -1502,6 +1513,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Set the most bytes of a request an HTTP/1 connection holds before it
+    /// writes them to its socket.
+    ///
+    /// A connection takes a streamed request body from its source until it
+    /// holds this much, and takes no more until all of it is written, so the
+    /// bytes it has taken run at most this far ahead of its socket.
+    ///
+    /// The default is hyper's own, about 400 KB. Values under 8192, hyper's
+    /// minimum, are raised to it.
+    pub fn http1_max_buf_size(mut self, max: usize) -> ClientBuilder {
+        self.config.http1_max_buf_size = Some(max.max(8192));
+        self
+    }
+
     /// Send headers as title case instead of lowercase.
     pub fn http1_title_case_headers(mut self) -> ClientBuilder {
         self.config.http1_title_case_headers = true;
@@ -1789,6 +1814,21 @@ impl ClientBuilder {
         D: Into<Option<Duration>>,
     {
         self.config.tcp_user_timeout = val.into();
+        self
+    }
+
+    /// Set the `TCP_NOTSENT_LOWAT` option on all sockets: the most bytes the
+    /// system holds that it has not sent yet.
+    ///
+    /// A socket at the limit takes no more bytes until some are sent, so what
+    /// a request has written runs at most this far, and the bytes in flight,
+    /// ahead of what the peer has received. The system goes on sizing the
+    /// bytes in flight by itself, so the option costs no throughput.
+    ///
+    /// If `None`, the option will not be set.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn tcp_notsent_lowat(mut self, lowat: impl Into<Option<u32>>) -> ClientBuilder {
+        self.config.tcp_notsent_lowat = lowat.into();
         self
     }
 

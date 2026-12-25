@@ -31,7 +31,70 @@ use crate::error::{cast_to_internal_error, BoxError};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
-pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
+type InnerHttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
+
+/// hyper-util's TCP connector, setting on each connection it opens the socket
+/// options hyper-util has no setter for. Every connection of a client is
+/// opened through it: straight to the server, to a proxy, and to a tunnel.
+#[derive(Clone)]
+pub(crate) struct HttpConnector {
+    http: InnerHttpConnector,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    notsent_lowat: Option<u32>,
+}
+
+impl HttpConnector {
+    pub(crate) fn new_with_resolver(resolver: DynResolver) -> Self {
+        Self {
+            http: InnerHttpConnector::new_with_resolver(resolver),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            notsent_lowat: None,
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn set_tcp_notsent_lowat(&mut self, lowat: Option<u32>) {
+        self.notsent_lowat = lowat;
+    }
+}
+
+impl std::ops::Deref for HttpConnector {
+    type Target = InnerHttpConnector;
+
+    fn deref(&self) -> &InnerHttpConnector {
+        &self.http
+    }
+}
+
+impl std::ops::DerefMut for HttpConnector {
+    fn deref_mut(&mut self) -> &mut InnerHttpConnector {
+        &mut self.http
+    }
+}
+
+impl Service<Uri> for HttpConnector {
+    type Response = <InnerHttpConnector as Service<Uri>>::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let connecting = self.http.call(dst);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let notsent_lowat = self.notsent_lowat;
+        Box::pin(async move {
+            let io = connecting.await?;
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            if let Some(lowat) = notsent_lowat {
+                socket2::SockRef::from(io.inner()).set_tcp_notsent_lowat(lowat)?;
+            }
+            Ok(io)
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum Connector {
@@ -465,6 +528,18 @@ where {
             Inner::RustlsTls { http, .. } => http.set_tcp_user_timeout(dur),
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => http.set_tcp_user_timeout(dur),
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) fn set_tcp_notsent_lowat(&mut self, lowat: Option<u32>) {
+        match &mut self.inner {
+            #[cfg(feature = "default-tls")]
+            Inner::DefaultTls(http, _tls) => http.set_tcp_notsent_lowat(lowat),
+            #[cfg(feature = "__rustls")]
+            Inner::RustlsTls { http, .. } => http.set_tcp_notsent_lowat(lowat),
+            #[cfg(not(feature = "__tls"))]
+            Inner::Http(http) => http.set_tcp_notsent_lowat(lowat),
         }
     }
 
